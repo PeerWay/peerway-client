@@ -348,42 +348,67 @@ fn deep_link_code(args: &[String]) -> Option<String> {
     None
 }
 
-/// The MSIX StartupTask cannot pass arguments, so a process started seconds
-/// after logon is treated as the autostart entry and opens in the tray.
+/// The MSIX StartupTask cannot pass arguments. The shell that activates the app
+/// (sihost/explorer) starts at logon, so a process whose parent was created
+/// seconds ago is the autostart entry and opens in the tray.
 /// shortcut: a manual launch within two minutes of logon also opens hidden;
 /// upgrade to a separate launcher executable only if that becomes a problem.
 #[cfg(all(windows, feature = "store"))]
 fn started_at_logon() -> bool {
-    use windows::Win32::System::RemoteDesktop::{
-        WTSFreeMemory, WTSLogonTime, WTSQuerySessionInformationW, WTS_CURRENT_SERVER_HANDLE,
-        WTS_CURRENT_SESSION,
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    let mut buffer = windows::core::PWSTR::null();
-    let mut size = 0u32;
-    if unsafe {
-        WTSQuerySessionInformationW(
-            Some(WTS_CURRENT_SERVER_HANDLE),
-            WTS_CURRENT_SESSION,
-            WTSLogonTime,
-            &mut buffer,
-            &mut size,
-        )
+    unsafe fn created(handle: HANDLE) -> Option<i64> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
+        Some(((creation.dwHighDateTime as i64) << 32) | creation.dwLowDateTime as i64)
     }
-    .is_err()
-        || buffer.is_null()
-        || size < 8
-    {
+
+    let parent = (|| {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut parent = None;
+        if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+            loop {
+                if entry.th32ProcessID == std::process::id() {
+                    parent = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = unsafe { CloseHandle(snapshot) };
+        parent
+    })();
+    let Some(parent) = parent else {
         return false;
+    };
+    let Ok(parent_handle) =
+        (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent) })
+    else {
+        return false;
+    };
+    let parent_start = unsafe { created(parent_handle) };
+    let own_start = unsafe { created(GetCurrentProcess()) };
+    let _ = unsafe { CloseHandle(parent_handle) };
+    match (parent_start, own_start) {
+        (Some(parent_start), Some(own_start)) => within_logon_window(parent_start, own_start),
+        _ => false,
     }
-    let logon = unsafe { std::ptr::read_unaligned(buffer.0 as *const i64) };
-    unsafe { WTSFreeMemory(buffer.0 as *mut _) };
-    let logon_unix = filetime_to_unix(logon);
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(logon_unix);
-    now_unix - logon_unix <= 120
 }
 
 #[cfg(not(all(windows, feature = "store")))]
@@ -393,9 +418,11 @@ fn started_at_logon() -> bool {
 }
 
 #[cfg_attr(not(all(windows, feature = "store")), allow(dead_code))]
-fn filetime_to_unix(filetime: i64) -> i64 {
-    // FILETIME counts 100 ns ticks from 1601-01-01.
-    filetime / 10_000_000 - 11_644_473_600
+fn within_logon_window(parent_start: i64, own_start: i64) -> bool {
+    if own_start < parent_start {
+        return false;
+    }
+    (own_start - parent_start) / 10_000_000 <= 120
 }
 
 /// Show the window already pointed at a code, so the send form is prefilled.
@@ -1082,11 +1109,14 @@ fn announce_update_error(app: &AppHandle, message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::filetime_to_unix;
+    use super::within_logon_window;
 
     #[test]
-    fn filetime_converts_to_unix_seconds() {
-        assert_eq!(filetime_to_unix(0), -11_644_473_600);
-        assert_eq!(filetime_to_unix(116_444_736_000_000_000), 0);
+    fn logon_window_only_covers_the_first_two_minutes() {
+        let tick = 10_000_000;
+        assert!(within_logon_window(0, 30 * tick));
+        assert!(within_logon_window(1_000, 1_000 + 120 * tick));
+        assert!(!within_logon_window(0, 121 * tick));
+        assert!(!within_logon_window(100, 50));
     }
 }
