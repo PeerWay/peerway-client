@@ -30,7 +30,7 @@ PeerWay está en beta gratuita. El cliente de escritorio es de código abierto (
 
 ## Novedades de esta versión
 
-Un solo código para todos tus equipos: el envío llega a todos los conectados y solo uno lo recibe. Gestiona y revoca dispositivos desde tu cuenta, marca uno como principal y oculta el nombre del equipo. Corrige la conexión al servidor en instalaciones nuevas de Microsoft Store.
+Un solo código para todos tus equipos: el envío llega a todos los conectados y solo uno lo recibe. Gestiona y revoca dispositivos desde tu cuenta, marca uno como principal y oculta el nombre del equipo. Al iniciar con el equipo, la app se queda en la bandeja sin abrir la ventana. Corrige la conexión al servidor en instalaciones nuevas de Microsoft Store.
 
 ## Características del producto
 
